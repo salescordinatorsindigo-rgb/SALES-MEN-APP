@@ -397,6 +397,7 @@ tr.inactive td{opacity:.55}
 .nb-item{display:flex;gap:10px;align-items:flex-start;padding:7px 8px;border-radius:10px;border:1px solid var(--line);background:#fff;cursor:pointer}
 .nb-item input{width:18px;height:18px;margin-top:2px;accent-color:var(--copper);flex:none}.nb-item small{display:block;color:var(--muted);font-size:11.5px;margin-top:2px}
 .nb-item.done{opacity:.55}.nb-act{margin-top:10px;justify-content:space-between}
+.mob-box{display:grid;gap:6px}.mob-row{display:flex;gap:6px;align-items:center}.mob-row input{flex:1;min-width:0}.mob-row .mob-l{flex:0 0 auto;width:86px;font-size:11.5px;line-height:1.2;color:#6B7280;font-weight:600}.mob-row .icon-btn{flex:0 0 auto}
 </style>
 </head>
 <body>
@@ -512,7 +513,7 @@ const I = {
    Data is stored in this browser (localStorage), one store per copy of the file.
    Designed & Developed by Madhu Nair
    ===================================================================== */
-const APP_VERSION = '3.8', APP_DATE = '12-Dec-2026';   // change both on every release
+const APP_VERSION = '3.9', APP_DATE = '13-Dec-2026';   // change both on every release
 const APP_NAME = 'Salesmen Reporting';
 const BASE_KEY = 'fieldReporting.v1';
 const KEY = BASE_KEY + '::' + location.pathname;
@@ -528,6 +529,41 @@ const pad = n => String(n).padStart(2,'0');
 const esc = s => String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const norm = s => String(s==null?'':s).replace(/[\s ]+/g,' ').trim();
 const key = s => norm(s).toLowerCase();
+/* 4.4: phone numbers — turns Busy / Excel / typed text into clean numbers.
+   Indian mobiles are kept as 10 digits (9876543210); foreign numbers written with + or 00 as +<country code><number>.
+   Several numbers may be separated by , ; / | & "or" "and", spaces or new lines. */
+function phoneOne(s){
+  const plus = /^\s*(\+|00)/.test(s); let d = String(s).replace(/\D/g, '');
+  if(plus && d.startsWith('00')) d = d.slice(2);
+  if(d.length === 10 && /^[6-9]/.test(d)) return d;
+  if(d.length === 11 && /^0[6-9]/.test(d)) return d.slice(1);
+  if(d.length === 12 && /^91[6-9]/.test(d)) return d.slice(2);
+  if(d.length === 13 && /^091[6-9]/.test(d)) return d.slice(3);
+  if(plus && !d.startsWith('91') && d.length >= 9 && d.length <= 15) return '+' + d;
+  return '';
+}
+function phoneParse(v){
+  const raw = Array.isArray(v) ? v.join(', ') : String(v == null ? '' : v);
+  const t = raw.replace(/[\uFFFD\u00A0]/g, ' ').replace(/\(0\)/g, '').replace(/(\d)\.(\d+)e\+?(\d+)/gi, (m, a, b, e) => +e === b.length ? a + b : ' ? ');   // 9.18377E+11 (Excel) cannot be read back
+  const list = [], add = n => { if(n && !list.includes(n)) list.push(n); };
+  let bad = /\?/.test(t);
+  t.split(/[,;\/|&\n]+|\bor\b|\band\b/i).forEach(seg => {
+    const g = seg.match(/[+]?\d+/g) || []; let i = 0;
+    while(i < g.length){
+      let acc = '', hit = null, j = i;
+      for(; j < g.length; j++){
+        acc += j === i ? g[j] : g[j].replace(/^\+/, ''); const n = acc.replace(/\D/g, '').length; if(n > 15) break;
+        const p = phoneOne(acc); if(p){ hit = {p, j}; if(!p.startsWith('+')) break; }   // Indian: first 10-digit match; foreign: longest
+      }
+      if(hit){ add(hit.p); i = hit.j + 1; } else { if(g[i].replace(/\D/g, '').length >= 3) bad = true; i++; }
+    }
+  });
+  return {list, bad:bad || (!list.length && /\d{3}/.test(t))};
+}
+const phones = v => phoneParse(v).list;
+const phoneShow = p => !p ? '' : p.startsWith('+') ? p : p.slice(0, 5) + ' ' + p.slice(5);
+const custPhones = c => phones(c && c.mobiles && c.mobiles.length ? c.mobiles : c ? c.mobile : '');   // old records: mobile text as typed
+const mobTxt = c => custPhones(c).map(phoneShow).join(', ') || (c && c.mobile ? norm(c.mobile) : '');
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 const isoOf = d => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
 const todayISO = () => isoOf(new Date());
@@ -794,26 +830,68 @@ function parsePinMaster(rowsOrWb, fileName){
   const o = {fileName, loadedAt:new Date().toISOString(), d, p, count:Object.keys(p).length, districts:d.length}; if(Object.keys(ll).length){ o.ll = ll; o.llCount = Object.keys(ll).length; } return o;
 }
 /* ---------- customer master ---------- */
+/* 4.4 / 3.9: Busy "List of Accounts" CSV repair. Busy sometimes writes one account on two or more lines (an address with
+   an Enter in it), leaves a quote open, or puts commas in an address without quotes. Each record is put back together by
+   finding its "Party State" cell (a known state followed by contact / mobile / GST / dealer type in the right places). */
+function busyRepair(rows, hi, H, cGroup, cState, cMob){
+  const W = H.length, off = n => n - cState, cGst = H.findIndex(c => /gst/.test(c)), cTyp = H.findIndex(c => /type of dealer/.test(c));
+  const states = new Set(['---others---', 'others']), sc = {};
+  rows.slice(hi + 1).forEach(r => { const v = key(r[cState]); if(r.length === W && v && !/\d|registered|composition/.test(v)) sc[v] = (sc[v] || 0) + 1;
+    const g = String(r[cGroup] || '').split('-').slice(1).join('-'); if(g) states.add(key(g)); });
+  Object.keys(sc).forEach(v => { if(sc[v] >= 2) states.add(v); });
+  const grpCount = {}; rows.slice(hi + 1).forEach(r => { const g = key(r[cGroup]); if(g) grpCount[g] = (grpCount[g] || 0) + 1; });
+  const isGroup = v => { const g = key(v); if(!g) return false; const t = g.split('-')[0].trim().toUpperCase();
+    return !!TYPE_MAP[t] || g === 'sundry debtors' || (grpCount[g] >= 3 && !states.has(g)); };
+  const isPh = v => /\d{3}/.test(v || '') && !/[a-z]{3}/i.test(v || ''), isGstV = v => /^\d{2}[A-Z]{5}\d{4}[A-Z]/i.test(norm(v)), isTyp = v => /registered|composition|consumer|unknown/i.test(v || '');
+  /* best place of the state cell in a list of cells (index or -1) */
+  const anchor = f => { let best = -1, bs = 0;
+    for(let k = cGroup + 1; k < f.length; k++){ if(!states.has(key(f[k]))) continue;
+      let s = 0; const at = c => c >= 0 ? f[k + off(c)] : '';
+      if(cMob >= 0 && isPh(at(cMob))) s += 3; if(cGst >= 0 && isGstV(at(cGst))) s += 3; if(cTyp >= 0 && isTyp(at(cTyp))) s += 2;
+      if(f.slice(k + 1).some(Boolean)) s += 1;
+      if(s > bs || (s === bs && s > 0)){ bs = s; best = k; } }
+    return bs >= 1 ? best : -1; };
+  const rebuild = (f, k) => { const head = f.slice(0, cGroup + 1), adds = f.slice(cGroup + 1, k).filter(Boolean), n = cState - cGroup - 1;
+    const a = adds.length > n ? adds.slice(0, n - 1).concat([adds.slice(n - 1).join(', ')]) : adds.concat(Array(n - adds.length).fill(''));
+    const tail = f.slice(k, k + W - cState); while(tail.length < W - cState) tail.push('');
+    return head.concat(a, tail); };
+  const ok = f => f.length === W && (states.has(key(f[cState])) || f.slice(cState + 1).some(Boolean));
+  const out = [], fix = {joined:0, merged:0, short:0};
+  for(let i = hi + 1; i < rows.length; i++){
+    let f = rows[i];
+    if(ok(f)){ out.push(f); continue; }
+    let k = anchor(f);
+    if(k < 0 && f._raw){ const g = f._raw.split(',').map(x => norm(x.replace(/^"+|"+$/g, ''))); const kg = anchor(g); if(kg >= 0){ f = g; k = kg; } }
+    if(k >= 0){ out.push(rebuild(f, k)); fix.joined++; continue; }
+    /* no state cell: the account goes on in the next line(s) */
+    let acc = f.slice(); while(acc.length && !acc[acc.length - 1]) acc.pop();
+    let done = false;
+    for(let j = i + 1; j < rows.length && j <= i + 4; j++){
+      const nx = rows[j]; if(isGroup(nx[cGroup]) && norm(nx[0])) break;
+      acc = acc.concat(nx); const kk = anchor(acc); i = j;
+      if(kk >= 0){ out.push(rebuild(acc, kk)); fix.merged++; done = true; break; }
+      while(acc.length && !acc[acc.length - 1]) acc.pop();
+    }
+    if(!done){ const g = acc.slice(0, W); while(g.length < W) g.push(''); out.push(g); fix.short++; }
+  }
+  return {rows:out, fix};
+}
 function parseCustomerRows(rows, fileName){
   const hi = rows.slice(0, 15).findIndex(r => r.some(c => /^name$|customer name|party name|account name|^customer$|^party$/i.test(norm(c))));
   if(hi < 0) throw new Error('Could not find the heading row (a "Name" or "Customer Name" column).');
-  const H = rows[hi].map(c => key(c)), out = [], seen = new Set(), issues = {joined:0, short:0};
+  const H = rows[hi].map(c => key(c)), out = [], seen = new Set(), issues = {joined:0, short:0, merged:0, mobiles:0, multi:0, mobCheck:0};
   const ix = re => H.findIndex(c => re.test(c));
   const busy = H.includes('parent group') && H.includes('add');
   const cName = ix(/^name$|customer name|party name|account name|^customer$|^party$/);
   const cGroup = busy ? H.indexOf('parent group') : ix(/type|group|category/);
   const cAdds = busy ? H.map((c, i) => c === 'add' ? i : -1).filter(i => i >= 0) : [ix(/address|^add/)].filter(i => i >= 0);
   const cState = ix(/party state|^state/), cDist = ix(/district/), cCity = ix(/city|location|place|town/);
-  const cPin = ix(/^pin|pincode|pin code|postal/), cContact = ix(/contact name|contact person|^contact$/), cMob = ix(/mobile|phone|contact no/), cGst = ix(/gstin|gst no/);
-  const tailLen = busy && cState > 0 ? H.length - cState : 0;
-  for(let i = hi + 1; i < rows.length; i++){
-    let f = rows[i];
-    if(busy && f.length !== H.length){
-      if(f.length < H.length && f._raw){ const g = f._raw.split(',').map(x => norm(x.replace(/^"|"$/g, ''))); if(g.length >= H.length) f = g; }
-      if(f.length > H.length){ const head = f.slice(0, cAdds[0]), tail = f.slice(f.length - tailLen), mid = f.slice(cAdds[0], f.length - tailLen);
-        f = head.concat([mid.filter(Boolean).join(', ')], Array(cAdds.length - 1).fill(''), tail); issues.joined++; }
-      else if(f.length < H.length) issues.short++;
-    }
+  const cPin = ix(/^pin|pincode|pin code|postal/), cContact = ix(/contact name|contact person|^contact$/), cGst = ix(/gstin|gst no/);
+  /* every column with mobile / phone numbers (Mobile, Mobile 2, Phone, Tel., WhatsApp, Contact No …) */
+  const cMobs = H.map((c, i) => /mobile|^mob\b|phone|whats ?app|^tel\b|telephone|contact no|cell/.test(c) && !/contact (name|person)/.test(c) ? i : -1).filter(i => i >= 0);
+  let body = rows.slice(hi + 1);
+  if(busy && cState > 0){ const R = busyRepair(rows, hi, H, cGroup, cState, cMobs.length ? cMobs[0] : -1); body = R.rows; Object.assign(issues, R.fix); }
+  for(const f of body){
     const name = norm(String(f[cName] || '').replace(/^"+|"+$/g, ''));
     if(!name || /^(grand\s*)?total/i.test(name) || seen.has(key(name))) continue;
     seen.add(key(name));
@@ -824,8 +902,13 @@ function parseCustomerRows(rows, fileName){
     let state = fixState(cState >= 0 ? f[cState] : ''); if(!state || state === 'Others'){ const gs = fixState(gState); if(gs && gs !== 'Others') state = gs; }
     let pin = cPin >= 0 ? String(f[cPin] || '').replace(/\D/g, '') : '';
     if(pin.length !== 6){ const all = pinsInText(addr + ' ' + (cCity >= 0 ? f[cCity] : '')); pin = all.filter(p => pinIdx(p)).pop() || all.pop() || ''; if(!pin){ const mp = metroPin(addr); if(mp && (!DB.pins || pinIdx(mp))) pin = mp; } }
-    out.push({id:key(name), name, type, group, addr, pin, state:state || 'Others', district:cDist >= 0 ? titleCase(f[cDist]) : '', city:cCity >= 0 ? norm(f[cCity]) : '',
-      contact:cContact >= 0 ? norm(f[cContact]) : '', mobile:cMob >= 0 ? norm(f[cMob]) : '', gstin:cGst >= 0 ? norm(f[cGst]) : ''});
+    const mobRaw = cMobs.map(c => norm(f[c])).filter(Boolean).join(', '), P = phoneParse(mobRaw);
+    const c = {id:key(name), name, type, group, addr, pin, state:state || 'Others', district:cDist >= 0 ? titleCase(f[cDist]) : '', city:cCity >= 0 ? norm(f[cCity]) : '',
+      contact:cContact >= 0 ? norm(f[cContact]) : '', mobile:P.list[0] || '', gstin:cGst >= 0 ? norm(f[cGst]) : ''};
+    if(P.list.length > 1) c.mobiles = P.list;
+    if(P.bad && mobRaw){ c.mobRaw = mobRaw; issues.mobCheck++; }
+    if(P.list.length){ issues.mobiles++; if(P.list.length > 1) issues.multi++; }
+    out.push(c);
   }
   if(!out.length) throw new Error('No customers found below the heading row.');
   return {list:out, issues};
@@ -1252,6 +1335,8 @@ function allCust(){
 }
 const isNewCust = c => !!(c && c.isNew);
 function smStates(){ const s = curSmObj(); return s && s.states.length ? s.states.slice().sort() : allStates().map(x => x[0]); }
+/* 3.9: one box per mobile number */
+const ncMobRow = i => `<div class="mob-row"><span class="mob-l">${i ? 'Mobile ' + (i + 1) : 'Mobile 1 (WhatsApp)'}</span><input class="mob-in" type="tel" inputmode="tel" maxlength="60" placeholder="10-digit mobile"><button type="button" class="icon-btn danger mob-rm" title="Remove this number" aria-label="Remove this number">${I.trash}</button></div>`;
 function newCustomer(name){
   return new Promise(res => {
     const s = curSmObj(); if(!s){ toast('Log in as the salesman to add a customer.', 'warn'); return res(null); }
@@ -1265,7 +1350,9 @@ function newCustomer(name){
         <div class="field" data-f="p"><label for="ncP">PIN code</label><input id="ncP" inputmode="numeric" maxlength="6" placeholder="6 digits"><small id="ncPh"></small><div class="err"></div></div>
         <div class="field" data-f="s"><label for="ncS">State <span class="req">*</span></label><select id="ncS"><option value="">— select —</option>${sts.map(x => `<option>${esc(x)}</option>`).join('')}</select><div class="err"></div></div>
         <div class="field" data-f="d"><label for="ncD">District <span class="req">*</span></label><select id="ncD"><option value="">— select state first —</option></select><div class="err"></div></div></div>
-      <div class="grid2" style="margin-top:10px"><div class="field"><label for="ncC">Contact person</label><input id="ncC" maxlength="60"></div><div class="field"><label for="ncM">Mobile</label><input id="ncM" inputmode="tel" maxlength="20"></div></div></form>`,
+      <div class="grid2" style="margin-top:10px"><div class="field"><label for="ncC">Contact person</label><input id="ncC" maxlength="60"></div></div>
+      <div class="field" data-f="m" style="margin-top:10px"><label>Mobile numbers <span class="muted" style="font-weight:400">— the first one is the WhatsApp number</span></label>
+        <div class="mob-box" id="ncMob">${ncMobRow(0)}</div><button type="button" class="btn btn-sm btn-ghost" id="ncMobAdd" style="margin-top:6px">${I.plus} Add another number</button><div class="err"></div></div></form>`,
       footer:`<button class="btn" data-no>Cancel</button><button class="btn btn-primary" data-ok>${I.check} Save customer</button>`});
     const fillD = (st, want) => { const ds = st ? stateDistricts(st).map(x => x[0]).filter(d => smCovers(s, {state:st, district:d})) : [];
       $('#ncD', m).innerHTML = st ? `<option value="">— select district —</option>${ds.map(d => `<option ${d === want ? 'selected' : ''}>${esc(d)}</option>`).join('')}` : '<option value="">— select state first —</option>'; };
@@ -1274,16 +1361,23 @@ function newCustomer(name){
       if(p.length === 6){ const r = districtsOfPin(p); if(r.list.length){ const [st, di] = r.list[0];
         if(sts.includes(st)){ $('#ncS', m).value = st; fillD(st, di); $('#ncPh', m).textContent = `${di}, ${st}${r.approx ? ' (nearest PIN)' : ''}`; }
         else $('#ncPh', m).textContent = `This PIN is in ${di}, ${st} — not in your area.`; } } };
-    const go = () => { ['n','a','p','s','d'].forEach(f => clearErr(m, f));
+    const mbox = $('#ncMob', m), relabel = () => $$('.mob-row', mbox).forEach((r, i) => { $('.mob-l', r).textContent = i ? 'Mobile ' + (i + 1) : 'Mobile 1 (WhatsApp)'; });
+    $('#ncMobAdd', m).onclick = () => { if($$('.mob-row', mbox).length >= 6) return; mbox.insertAdjacentHTML('beforeend', ncMobRow($$('.mob-row', mbox).length)); $$('.mob-in', mbox).pop().focus(); };
+    mbox.addEventListener('click', e => { const b = e.target.closest('.mob-rm'); if(!b) return; if($$('.mob-row', mbox).length > 1) b.closest('.mob-row').remove(); else $('.mob-in', mbox).value = ''; relabel(); });
+    const go = () => { ['n','a','p','s','d','m'].forEach(f => clearErr(m, f));
+      const mobs = []; let mErr = '';
+      $$('.mob-in', m).forEach((inp, i) => { const v = norm(inp.value); if(!v || mErr) return; const P = phoneParse(v); if(!P.list.length || P.bad) mErr = `Mobile ${i + 1} “${v}” is not a 10-digit mobile number.`; else P.list.forEach(n => { if(!mobs.includes(n)) mobs.push(n); }); });
       const nm = norm($('#ncN', m).value), addr = norm($('#ncA', m).value), pin = $('#ncP', m).value, st = $('#ncS', m).value, di = $('#ncD', m).value; let ok = true;
       if(nm.length < 3){ setErr(m, 'n', 'Enter the customer name.'); ok = false; }
       else if(allCust().some(c => key(c.name) === key(nm))){ setErr(m, 'n', 'A customer with this name already exists — search for it instead.'); ok = false; }
       if(pin && !/^[1-9]\d{5}$/.test(pin)){ setErr(m, 'p', 'PIN code must be 6 digits (or leave it blank).'); ok = false; }
       if(!st){ setErr(m, 's', 'Choose the state.'); ok = false; }
       if(!di){ setErr(m, 'd', 'Choose the district.'); ok = false; }
+      if(mErr){ setErr(m, 'm', mErr); ok = false; }
       if(!ok) return;
-      const c = {id:'n:' + key(nm), name:nm.toUpperCase(), type:$('#ncT', m).value, group:'', addr, pin, state:st, district:di, city:'', contact:norm($('#ncC', m).value), mobile:norm($('#ncM', m).value), gstin:'',
+      const c = {id:'n:' + key(nm), name:nm.toUpperCase(), type:$('#ncT', m).value, group:'', addr, pin, state:st, district:di, city:'', contact:norm($('#ncC', m).value), mobile:mobs[0] || '', gstin:'',
         isNew:true, smId:s.id, by:s.name, createdAt:new Date().toISOString()};
+      if(mobs.length > 1) c.mobiles = mobs;
       DB.newCust = (DB.newCust || []).concat(c); save(); closeModal(); toast(`New customer added: ${c.name}.`, 'success'); res(c); };
     $('[data-no]', m).onclick = () => { closeModal(); res(null); }; $('[data-ok]', m).onclick = go; $('#ncf', m).onsubmit = e => { e.preventDefault(); go(); };
     setTimeout(() => $(name ? '#ncA' : '#ncN', m).focus(), 50);
@@ -1377,7 +1471,7 @@ const nextMin = () => addDays(todayISO(), 1), nextMax = () => addDays(todayISO()
 function visitForm(c){
   const pl = planOf(c.id), mn = nextMin(), mx = nextMax(); let ord = false;
   const m = openModal({title:'Visit entry — ' + fmtShort(UI.veDate), size:'wide', body:`<div class="vf-head"><b>${esc(c.name)}</b> ${tyBadge(c.type)}${pl ? ` <span class="badge b-plan">Planned ${fmtShort(pl.planDate)}</span>` : ''}
-      <div class="small muted">${esc([c.addr && c.addr.slice(0, 90), c.district, c.pin].filter(Boolean).join(' · '))}${c.mobile ? ' · <b>' + esc(c.mobile) + '</b>' : ''}</div></div>
+      <div class="small muted">${esc([c.addr && c.addr.slice(0, 90), c.district, c.pin].filter(Boolean).join(' · '))}${c.mobile ? ' · <b>' + esc(mobTxt(c)) + '</b>' : ''}</div></div>
     <div class="vf-info">${custInfoHTML(c)}</div>
     <form id="vff" novalidate autocomplete="off"><div class="grid2">
       <div class="field"><label>Order received?</label><div class="seg seg-yn" id="vfO"><button type="button" data-v="1">Yes</button><button type="button" class="on" data-v="0">No</button></div><small>If Yes, the sales coordinator enters the order amount.</small></div>
@@ -1541,7 +1635,7 @@ function custCardHTML(c){
       <div class="small muted" style="margin-top:3px">${esc(c.addr || 'Address not available')}</div></div>
       <button type="button" class="btn btn-sm btn-danger" data-act="not-live" data-id="${esc(c.id)}" title="Hide this customer from search and planning">${I.eyeoff} Mark as Not live</button></div>
     <div class="cc-grid"><div><span>PIN · District</span><b>${esc(c.pin || '—')}${c.district ? ' · ' + esc(c.district) : ''}</b>${c.distApprox ? ' <span class="badge b-warn">approx.</span>' : ''}</div><div><span>State</span><b>${esc(c.state || '—')}</b></div>
-      <div><span>Contact · Mobile</span><b>${esc(c.contact || '—')}${c.mobile ? ' · ' + esc(c.mobile) : ''}</b></div><div><span>Last visit</span><b>${lv ? fmtShort(lv) + ` (${diffDays(todayISO(), lv)} days ago)` : 'Never'}</b></div>
+      <div><span>Contact · Mobile</span><b>${esc(c.contact || '—')}${custPhones(c).length ? ' · ' + custPhones(c).map(n => `<a href="tel:${n.startsWith('+') ? n : '+91' + n}">${esc(phoneShow(n))}</a>`).join(', ') : c.mobile ? ' · ' + esc(mobTxt(c)) : ''}</b></div><div><span>Last visit</span><b>${lv ? fmtShort(lv) + ` (${diffDays(todayISO(), lv)} days ago)` : 'Never'}</b></div>
       <div><span>Visits this month</span><b>${mc}</b></div><div><span>Last order</span><b>${lastOrder ? money(lastOrder.orderAmt) + ' · ' + fmtShort(lastOrder.date) : '—'}</b></div>
       <div><span>Planned visit</span><b>${pl ? fmtShort(pl.planDate) : '—'}</b></div><div><span>GSTIN</span><b>${esc(c.gstin || '—')}</b></div></div>
     ${DB.os ? `<div class="cc-os"><span class="cc-os-h">Outstanding <small>as on ${fmtShort(DB.os.asOn)}</small></span>${osMiniHTML(c, {full:true})}</div>` : ''}</div>`;
@@ -1555,7 +1649,7 @@ function plannedForEntryHTML(d){
     <a class="btn btn-sm btn-ghost" href="#plan">${I.route} Plan more</a></div>
     ${list.length ? `<div class="pt-list">${list.map(({p, c}) => { const od = p.planDate < d;
       return `<div class="pt-item ${od ? 'overdue' : ''}" data-id="${esc(c.id)}"><div class="pt-c"><b>${esc(c.name)}</b> ${tyBadge(c.type)}${od ? ` <span class="badge b-bad">Overdue · planned ${fmtShort(p.planDate)}</span>` : ''}${p.resched ? ` <span class="badge b-warn" title="Moved after a missed visit">Re-planned ×${p.resched}</span>` : ''}
-          <small>${esc([c.addr && c.addr.slice(0, 80), c.district, c.pin].filter(Boolean).join(' · '))}${c.mobile ? ' · <b>' + esc(c.mobile) + '</b>' : ''}</small><small>Last visit: ${lvRed(lastVisitOf(c.id))}</small>${osMiniHTML(c)}</div>
+          <small>${esc([c.addr && c.addr.slice(0, 80), c.district, c.pin].filter(Boolean).join(' · '))}${c.mobile ? ' · <b>' + esc(mobTxt(c)) + '</b>' : ''}</small><small>Last visit: ${lvRed(lastVisitOf(c.id))}</small>${osMiniHTML(c)}</div>
         <div class="pt-a"><button class="btn btn-sm" data-act="pt-info" title="Last visit · remark · outstanding">${I.info}</button>
           <button class="btn btn-sm btn-primary" data-act="pt-visit">${I.check} Enter visit</button><button class="btn btn-sm btn-danger" data-act="pt-miss">✕ Not visited</button></div></div>`; }).join('')}</div>`
       : `<p class="small muted" style="margin:0">No planned visits pending for this date.</p>`}</section>`;
@@ -1792,7 +1886,7 @@ function makePlanHTML(){
         return `<tr data-id="${esc(c.id)}" class="${UI.pSel[c.id] ? 'ticked' : ''} ${here ? 'inplan' : ''}"><td class="ck">${here ? I.check : `<input type="checkbox" class="p-ck" ${UI.pSel[c.id] ? 'checked' : ''} aria-label="Select ${esc(c.name)}">`}</td>
           <td class="cust">${esc(c.name)}<div style="margin-top:3px">${tyBadge(c.type)} ${catBadge(c)}</div></td><td><div class="addr">${esc(c.addr) || '<span class="muted">—</span>'}</div></td>
           <td class="small nowrap">${esc(c.pin || '—')}<div class="muted">${esc(c.district || '—')}${c.distApprox ? ' *' : ''}</div></td>
-          <td class="small">${esc(c.contact || '—')}<div>${c.mobile ? `<b>${esc(c.mobile)}</b>` : '<span class="muted">—</span>'}</div></td>
+          <td class="small">${esc(c.contact || '—')}<div>${c.mobile ? `<b>${esc(mobTxt(c))}</b>` : '<span class="muted">—</span>'}</div></td>
           ${DB.os ? osCellHTML(c) : ''}
           <td class="small nowrap">${l ? `<b class="lv-red">${fmtShort(l)}</b><div class="muted">${diffDays(t, l)} days ago</div>` : '<span class="muted">Never</span>'}</td>
           <td class="small nowrap">${here ? '<span class="badge b-ok">In this plan</span>' : pl ? `<span class="badge b-plan">Planned ${fmtShort(pl.planDate)}</span>` : '<span class="muted">—</span>'}</td></tr>`; }).join('')}
@@ -1805,7 +1899,7 @@ function makePlanHTML(){
 
   <section class="card"><div class="card-head"><div><h3>Plan for ${fmtLong(UI.pDate)} <span class="muted" style="font-family:var(--sans);font-size:14px">(${WD[parseISO(UI.pDate).getDay()]})</span></h3><div class="sub">${onDate.length} visit${onDate.length === 1 ? '' : 's'} planned${onDate.length ? ' · districts: ' + esc([...new Set(onDate.map(p => (custById(p.customerId) || {}).district).filter(Boolean))].join(', ')) : ''}</div></div>
     ${onDate.length ? `<div class="row"><button class="btn btn-pdf btn-sm" data-act="dp-pdf" data-v="${UI.pDate}">${I.pdf} PDF</button><button class="btn btn-sm" data-act="dp-print" data-v="${UI.pDate}">${I.print} Print</button><button class="btn btn-excel btn-sm" data-act="dp-wa" data-v="${UI.pDate}">${I.wa} WhatsApp</button></div>` : ''}</div>
-    ${onDate.length ? `<div class="pt-list">${onDate.map(p => { const c = custById(p.customerId) || {name:p.customerId}; return `<div class="pt-item" data-pid="${p.id}"><div class="pt-c"><b>${esc(c.name)}</b> ${tyBadge(c.type)}<small>${esc([c.district, c.pin].filter(Boolean).join(' · '))}${c.mobile ? ' · ' + esc(c.mobile) : ''}</small></div><div class="pt-a"><button class="icon-btn danger" data-act="p-rm" title="Remove from plan">${I.trash}</button></div></div>`; }).join('')}</div>`
+    ${onDate.length ? `<div class="pt-list">${onDate.map(p => { const c = custById(p.customerId) || {name:p.customerId}; return `<div class="pt-item" data-pid="${p.id}"><div class="pt-c"><b>${esc(c.name)}</b> ${tyBadge(c.type)}<small>${esc([c.district, c.pin].filter(Boolean).join(' · '))}${c.mobile ? ' · ' + esc(mobTxt(c)) : ''}</small></div><div class="pt-a"><button class="icon-btn danger" data-act="p-rm" title="Remove from plan">${I.trash}</button></div></div>`; }).join('')}</div>`
       : '<p class="small muted" style="margin:0">Nothing planned for this date yet — select customers above.</p>'}</section>`;
 }
 function addSelectedToPlan(){
@@ -1853,7 +1947,7 @@ function movePlan(pid, d){
 function dayPlanRows(date){ return pendingPlans().filter(p => p.planDate === date).map(p => custById(p.customerId)).filter(Boolean); }
 function dayPlanText(date){
   const L = dayPlanRows(date);
-  return `*Visit plan — ${fmtShort(date)}*\n${curSm() ? 'Salesman: ' + dispName() + '\n' : ''}${companyName()}\n\n` + L.map((c, i) => `${i + 1}. *${c.name}* (${c.type})\n   ${c.addr || ''}${c.pin && !String(c.addr).includes(c.pin) ? ' - ' + c.pin : ''}\n   ${[c.district, c.state].filter(Boolean).join(', ')}${c.contact || c.mobile ? '\n   Contact: ' + [c.contact, c.mobile].filter(Boolean).join(' · ') : ''}`).join('\n\n') + `\n\nTotal: ${L.length} visit${L.length === 1 ? '' : 's'}`;
+  return `*Visit plan — ${fmtShort(date)}*\n${curSm() ? 'Salesman: ' + dispName() + '\n' : ''}${companyName()}\n\n` + L.map((c, i) => `${i + 1}. *${c.name}* (${c.type})\n   ${c.addr || ''}${c.pin && !String(c.addr).includes(c.pin) ? ' - ' + c.pin : ''}\n   ${[c.district, c.state].filter(Boolean).join(', ')}${c.contact || c.mobile ? '\n   Contact: ' + [c.contact, mobTxt(c)].filter(Boolean).join(' · ') : ''}`).join('\n\n') + `\n\nTotal: ${L.length} visit${L.length === 1 ? '' : 's'}`;
 }
 function copyText(t){
   const done = () => toast('Copied — paste it in WhatsApp.', 'success');
@@ -1871,7 +1965,7 @@ function dayPlanPrint(date){
   w.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Visit plan ${fmtShort(date)}</title><style>body{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#1B2433}h1{font-family:Georgia,serif;margin:0;color:#132743}p{margin:4px 0 14px;color:#555}table{width:100%;border-collapse:collapse;font-size:12.5px}th{background:#132743;color:#fff;text-align:left;padding:7px}td{border-bottom:1px solid #ddd;padding:7px;vertical-align:top}td.n{width:24px}.t{font-size:10px;font-weight:700;color:#B8733A;text-transform:uppercase}</style></head><body>
     <h1>Visit plan — ${fmtLong(date)}</h1><p>${esc(companyName())}${curSm() ? ' · Salesman: <b>' + esc(dispName()) + '</b>' : ''} · ${L.length} visits</p>
     <table><thead><tr><th>#</th><th>Customer</th><th>Address</th><th>PIN · District</th><th>Contact · Mobile</th><th>Outstanding</th><th>Visited / Order / Reason</th></tr></thead><tbody>
-    ${L.map((c, i) => `<tr><td class="n">${i + 1}</td><td><b>${esc(c.name)}</b><div class="t">${esc(c.type)}</div></td><td>${esc(c.addr)}</td><td>${esc(c.pin)}<br>${esc(c.district)}, ${esc(c.state)}</td><td>${esc(c.contact)}<br><b>${esc(c.mobile)}</b></td><td>${osOf(c) ? 'Rs.' + num(osOf(c).c) + (osOver(osOf(c)) > 0 ? '<br><b style="color:#B4232A">OD Rs.' + num(osOver(osOf(c))) + '</b>' : '') : '-'}</td><td style="width:150px"></td></tr>`).join('')}
+    ${L.map((c, i) => `<tr><td class="n">${i + 1}</td><td><b>${esc(c.name)}</b><div class="t">${esc(c.type)}</div></td><td>${esc(c.addr)}</td><td>${esc(c.pin)}<br>${esc(c.district)}, ${esc(c.state)}</td><td>${esc(c.contact)}<br><b>${esc(mobTxt(c))}</b></td><td>${osOf(c) ? 'Rs.' + num(osOf(c).c) + (osOver(osOf(c)) > 0 ? '<br><b style="color:#B4232A">OD Rs.' + num(osOver(osOf(c))) + '</b>' : '') : '-'}</td><td style="width:150px"></td></tr>`).join('')}
     </tbody></table><p style="margin-top:14px;font-size:11px">Designed &amp; Developed by Madhu Nair</p><script>window.onload=()=>{window.print();}<\/script></body></html>`);
   w.document.close();
 }
@@ -1964,7 +2058,7 @@ const BUILD = {
     const q = key(UI.rQ || ''), L = all.filter(c => (!UI.rState || c.state === UI.rState) && (!UI.rDist || c.district === UI.rDist) && (!UI.rCat || catOf(c) === UI.rCat) && (!q || key(c.name).includes(q)))
       .sort((a, b) => (a.state || '').localeCompare(b.state || '') || (a.district ? 0 : 1) - (b.district ? 0 : 1) || (a.district || '').localeCompare(b.district || '') || (a.pin || '999999').localeCompare(b.pin || '999999') || a.name.localeCompare(b.name));
     const n = k => all.filter(c => catOf(c) === k).length;
-    const rows = L.map((c, i) => { const o = osOf(c); return {n:i + 1, cid:c.id, customer:c.name, type:c.type, state:c.state, district:c.district, pin:c.pin, mobile:c.mobile, cat:catOf(c), last:lv[c.id] || '', v12:vc[c.id] || 0, osc:o ? o.c : null, od:o ? osOver(o) : null}; });
+    const rows = L.map((c, i) => { const o = osOf(c); return {n:i + 1, cid:c.id, customer:c.name, type:c.type, state:c.state, district:c.district, pin:c.pin, mobile:mobTxt(c), cat:catOf(c), last:lv[c.id] || '', v12:vc[c.id] || 0, osc:o ? o.c : null, od:o ? osOver(o) : null}; });
     return {title:'My customers', file:'Customers', period:`${num(L.length)} of ${num(all.length)} customers in my area`,
       controls:`<div class="field" style="min-width:200px"><label for="rQ">Find customer</label><input type="search" id="rQ" value="${esc(UI.rQ || '')}" placeholder="Name…"></div>
         <div class="field"><label for="rState">State</label><select id="rState"><option value="">All states</option>${states.map(s => `<option ${s === UI.rState ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select></div>
@@ -1977,7 +2071,7 @@ const BUILD = {
   os(){
     const t = todayISO(), lv = lastVisitMap(), only = UI.rOsOnly || 'od';
     const pool = liveCustomers().map(c => ({c, o:osOf(c)})).filter(x => x.o && (only === 'all' || osOver(x.o) > 0) && (!UI.rState || x.c.state === UI.rState));
-    const rows = pool.map(({c, o}) => ({customer:c.name, type:c.type, district:c.district, pin:c.pin, mobile:c.mobile, closing:o.c, nd:o.nd, od:osOver(o), b61:r2((o.b61 || 0) + (o.b91 || 0) + (o.b121 || 0) + (o.b181 || 0)), last:lv[c.id] || '', plan:(planOf(c.id) || {}).planDate || ''}))
+    const rows = pool.map(({c, o}) => ({customer:c.name, type:c.type, district:c.district, pin:c.pin, mobile:mobTxt(c), closing:o.c, nd:o.nd, od:osOver(o), b61:r2((o.b61 || 0) + (o.b91 || 0) + (o.b121 || 0) + (o.b181 || 0)), last:lv[c.id] || '', plan:(planOf(c.id) || {}).planDate || ''}))
       .sort((a, b) => b.od - a.od || b.closing - a.closing);
     const S = k => r2(rows.reduce((a, r) => a + (r[k] || 0), 0)), states = [...new Set(liveCustomers().map(c => c.state))].sort();
     return {title:'Outstanding — my customers', file:'Outstanding', period:DB.os ? `As on ${fmtLong(DB.os.asOn)}` : 'Outstanding not loaded',
@@ -2169,7 +2263,7 @@ async function dayPlanPDF(date){
   const S = {title:`Day Plan — ${fmtShort(date)}`, file:'DayPlan_' + date, period:fmtLong(date),
     kpis:[{l:'Planned visits', v:num(L.length), h:'', c:''}, {l:'Districts', v:num(new Set(L.map(c => c.district)).size), h:[...new Set(L.map(c => c.district).filter(Boolean))].slice(0, 3).join(', '), c:''}, {l:'Salesman', v:dispName() || '—', h:'', c:''}, {l:'Date', v:fmtShort(date), h:WD[parseISO(date).getDay()], c:''}],
     columns:[col('#','n','num'), col('Customer','name','text',{bold:true}), col('Type','type'), col('Address','addr'), col('PIN','pin'), col('District','district'), col('Contact','contact'), col('Mobile','mobile'), ...(DB.os ? [col('Outstanding','osc','money'), col('Overdue','osd','money')] : []), col('Visited / Order / Remarks','blank')],
-    rows:L.map((c, i) => { const o = osOf(c); return {n:i + 1, name:c.name, type:c.type, addr:c.addr, pin:c.pin, district:c.district, contact:c.contact, mobile:c.mobile, osc:o ? o.c : null, osd:o ? osOver(o) : null, blank:''}; })};
+    rows:L.map((c, i) => { const o = osOf(c); return {n:i + 1, name:c.name, type:c.type, addr:c.addr, pin:c.pin, district:c.district, contact:c.contact, mobile:mobTxt(c), osc:o ? o.c : null, osd:o ? osOver(o) : null, blank:''}; })};
   await exportPDF(S);
 }
 
@@ -2884,7 +2978,7 @@ function fuRender(){
   el.id = 'fuFloat'; el.className = 'fu-float'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-label', 'Planned visits due');
   el.innerHTML = `<div class="ff-head">${I.bell}<h4>Planned visits due (${due.length})</h4><button type="button" data-act="fu-mini" title="Minimise">–</button><button type="button" data-act="fu-snooze" title="Close">×</button></div>
     <div class="ff-sub">${nT ? `<b style="color:#B8733A">${nT}</b> today` : ''}${nT && due.length - nT ? ' · ' : ''}${due.length - nT ? `<b style="color:#B4232A">${due.length - nT}</b> overdue` : ''} — record each one in Visit Entry.</div>
-    <div class="ff-body">${due.map(({p, c}) => { const od = diffDays(t, p.planDate); return `<div class="fu-item ${od > 0 ? 'overdue' : 'today'}"><div class="fi"><b>${esc(c.name)}</b><small>${esc([c.district, c.pin].filter(Boolean).join(' · '))} · ${od > 0 ? `<span style="color:#B4232A;font-weight:700">overdue ${od}d</span>` : 'today'}${c.mobile ? ' · ' + esc(c.mobile) : ''}</small></div></div>`; }).join('')}</div>
+    <div class="ff-body">${due.map(({p, c}) => { const od = diffDays(t, p.planDate); return `<div class="fu-item ${od > 0 ? 'overdue' : 'today'}"><div class="fi"><b>${esc(c.name)}</b><small>${esc([c.district, c.pin].filter(Boolean).join(' · '))} · ${od > 0 ? `<span style="color:#B4232A;font-weight:700">overdue ${od}d</span>` : 'today'}${c.mobile ? ' · ' + esc(mobTxt(c)) : ''}</small></div></div>`; }).join('')}</div>
     <div class="ff-foot"><a class="btn btn-sm btn-primary" href="#entry" data-act="fu-mini">${I.check} Open Visit Entry</a><button class="btn btn-sm" data-act="fu-snooze">${fuEveryMs() === Infinity ? 'Close' : 'Remind me later'}</button></div>`;
   document.body.appendChild(el);
 }
