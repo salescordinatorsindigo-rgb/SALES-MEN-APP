@@ -398,6 +398,8 @@ tr.inactive td{opacity:.55}
 .nb-item input{width:18px;height:18px;margin-top:2px;accent-color:var(--copper);flex:none}.nb-item small{display:block;color:var(--muted);font-size:11.5px;margin-top:2px}
 .nb-item.done{opacity:.55}.nb-act{margin-top:10px;justify-content:space-between}
 .mob-box{display:grid;gap:6px}.mob-row{display:flex;gap:6px;align-items:center}.mob-row input{flex:1;min-width:0}.mob-row .mob-l{flex:0 0 auto;width:86px;font-size:11.5px;line-height:1.2;color:#6B7280;font-weight:600}.mob-row .icon-btn{flex:0 0 auto}
+.trav-open{border:2px solid #D97706;background:#FFF7ED}
+.cc-pend{margin-top:10px}.cc-pend table.data{font-size:12.5px}
 </style>
 </head>
 <body>
@@ -445,7 +447,7 @@ tr.inactive td{opacity:.55}
     <button type="button" class="ord-chip" id="ordChip" data-act="ord-list" hidden></button>
     <button type="button" class="live-pill" id="livePill" data-act="live-pill" hidden></button>
     <span class="user-chip" id="userChip" hidden></span>
-    <button class="icon-btn lock-btn" data-act="lock" title="Lock the app" aria-label="Lock the app"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></button>
+    <button class="icon-btn lock-btn" data-act="lock" title="Log out (lock the app)" aria-label="Log out"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></button>
   </div>
 </header>
 <main id="main" tabindex="-1"></main>
@@ -513,7 +515,7 @@ const I = {
    Data is stored in this browser (localStorage), one store per copy of the file.
    Designed & Developed by Madhu Nair
    ===================================================================== */
-const APP_VERSION = '3.9', APP_DATE = '13-Dec-2026';   // change both on every release
+const APP_VERSION = '4.1', APP_DATE = '17-Dec-2026';   // change both on every release
 const APP_NAME = 'Salesmen Reporting';
 const BASE_KEY = 'fieldReporting.v1';
 const KEY = BASE_KEY + '::' + location.pathname;
@@ -592,7 +594,7 @@ const checkAdmin = pw => cyrb53(String(pw||'').trim()) === ADMIN_HASH;
 /* ---------------- data store ---------------- */
 function blankDB(){
   return {settings:{company:'', logo:'', backDays:2, fuEvery:30, planDays:{day:1, week:7, month:30}, role:'SM'},
-    team:[], customers:[], master:null, pins:null, os:null, notLive:{}, visits:[], plans:[], missed:[], custCat:{}, newCust:[], orders:[],
+    team:[], customers:[], master:null, pins:null, os:null, notLive:{}, visits:[], plans:[], missed:[], custCat:{}, newCust:[], trips:[], att:{}, orders:[],
     meta:{created:new Date().toISOString(), lastBackup:null}};
 }
 function normSm(x){
@@ -611,6 +613,8 @@ function normalizeDB(d){
   b.os = d.os && d.os.rows && typeof d.os.rows === 'object' ? d.os : null;
   b.custCat = d.custCat && typeof d.custCat === 'object' ? d.custCat : {};
   b.newCust = Array.isArray(d.newCust) ? d.newCust.filter(c => c && c.id && c.name) : [];
+  b.trips = Array.isArray(d.trips) ? d.trips.filter(x => x && x.id && x.start && x.smId) : [];   // 4.0: travel + INDIGO H.O. visits
+  b.att = d.att && typeof d.att === 'object' ? d.att : {};   // 4.1: login / logout register
   b.orders = Array.isArray(d.orders) ? d.orders.filter(o => o && (o.visitId || o.sm)) : [];
   b.missed = Array.isArray(d.missed) ? d.missed.filter(x => x && validISO(x.planDate) && x.customerId) : [];
   b.team = Array.isArray(d.team) ? d.team.filter(x => x && x.id && x.name).map(normSm) : [];
@@ -1242,12 +1246,14 @@ function showGate(){
 function unlock(who){
   setSession(who); try{ if(who !== 'admin') localStorage.setItem(LASTUSER_KEY, who); }catch(e){}
   if(who === 'admin' && location.hash.slice(1).split('/')[0] !== 'home') location.hash = '#settings';
-  $('#gate').hidden = true; document.body.style.overflow = ''; render();
+  $('#gate').hidden = true; document.body.style.overflow = ''; if(who !== 'admin' && attMark('in')) save(); render();
   setTimeout(() => fuCheck(true), 600);
   setTimeout(() => { try{ odCheck(true); }catch(e){} }, 2500);
   try{ if(liveOn()) liveWrite(false).then(() => feedCheck()); }catch(e){}
 }
-function lockApp(){ setSession(null); closeModal(); fuState = 'hidden'; fuRender(); render(); showGate(); }
+async function lockApp(){
+  if(curSm() && attMark('out')){ save(); clearTimeout(liveTimer); toast('Logging out — saving your logout time…', 'info', 2500); try{ if(liveOn()) await Promise.race([liveWrite(false), new Promise(r => setTimeout(r, 9000))]); }catch(e){} }
+  setSession(null); closeModal(); fuState = 'hidden'; fuRender(); render(); showGate(); }
 function changePassword(){
   const s = curSmObj(); if(isAdmin() || !s) return;
   const m = openModal({title:'Change my password', size:'sm', body:`<form id="pwc" novalidate>
@@ -1568,7 +1574,7 @@ function pageHome(){
 }
 /* home: send my data to office (one tap while travelling)
    3.8: after the office confirms the save, the button is replaced by "Updated on <date time>" until a new entry or an edit */
-const syncSig = s => s ? String(cyrb53(JSON.stringify([DB.visits.filter(v => v.smId === s.id), DB.plans.filter(p => p.smId === s.id), DB.missed.filter(x => x.smId === s.id), DB.custCat[s.id] || {}, (DB.newCust || []).filter(c => c.smId === s.id)]))) : '';
+const syncSig = s => s ? String(cyrb53(JSON.stringify([DB.visits.filter(v => v.smId === s.id), DB.plans.filter(p => p.smId === s.id), DB.missed.filter(x => x.smId === s.id), DB.custCat[s.id] || {}, (DB.newCust || []).filter(c => c.smId === s.id)].concat((() => { const T = (DB.trips || []).filter(x => x.smId === s.id); return T.length ? [T] : []; })())))) : '';
 const sentOf = s => (s && DB.meta.sent && DB.meta.sent[s.id]) || null;
 const isUpdated = s => { const x = sentOf(s); return !!(x && x.sig === syncSig(s)); };
 const dtNice = iso => { if(!iso) return ''; const d = new Date(iso); let h = d.getHours(); const ap = h >= 12 ? 'PM' : 'AM'; h = h % 12 || 12; return `${fmtShort(isoOf(d))}, ${h}:${String(d.getMinutes()).padStart(2, '0')} ${ap}`; };
@@ -1638,7 +1644,7 @@ function custCardHTML(c){
       <div><span>Contact · Mobile</span><b>${esc(c.contact || '—')}${custPhones(c).length ? ' · ' + custPhones(c).map(n => `<a href="tel:${n.startsWith('+') ? n : '+91' + n}">${esc(phoneShow(n))}</a>`).join(', ') : c.mobile ? ' · ' + esc(mobTxt(c)) : ''}</b></div><div><span>Last visit</span><b>${lv ? fmtShort(lv) + ` (${diffDays(todayISO(), lv)} days ago)` : 'Never'}</b></div>
       <div><span>Visits this month</span><b>${mc}</b></div><div><span>Last order</span><b>${lastOrder ? money(lastOrder.orderAmt) + ' · ' + fmtShort(lastOrder.date) : '—'}</b></div>
       <div><span>Planned visit</span><b>${pl ? fmtShort(pl.planDate) : '—'}</b></div><div><span>GSTIN</span><b>${esc(c.gstin || '—')}</b></div></div>
-    ${DB.os ? `<div class="cc-os"><span class="cc-os-h">Outstanding <small>as on ${fmtShort(DB.os.asOn)}</small></span>${osMiniHTML(c, {full:true})}</div>` : ''}</div>`;
+    ${DB.os ? `<div class="cc-os"><span class="cc-os-h">Outstanding <small>as on ${fmtShort(DB.os.asOn)}</small></span>${osMiniHTML(c, {full:true})}</div>` : ''}${pendMiniHTML(c)}</div>`;
 }
 /* planned visits for the entry date (and overdue ones when the date is today) */
 function plannedForEntryHTML(d){
@@ -1665,8 +1671,9 @@ function pageEntry(){
   ${osBandHTML()}
   ${(() => { const nP = PP().filter(p => p.planDate === UI.veDate || (UI.veDate === t && p.planDate < t)).length; if(!UI.veTab) UI.veTab = nP ? 'plan' : 'free';
     return `<div class="tabs ve-tabs" role="tablist"><button class="tab ${UI.veTab === 'plan' ? 'active' : ''}" data-act="ve-tab" data-v="plan">${I.cal.replace('<svg', '<svg width="16" height="16" style="vertical-align:-3px"')} Planned visit${nP ? ` <span class="tab-n">${nP}</span>` : ''}</button>
-      <button class="tab ${UI.veTab === 'free' ? 'active' : ''}" data-act="ve-tab" data-v="free">${I.plus.replace('<svg', '<svg width="16" height="16" style="vertical-align:-3px"')} Unplanned visit</button></div>`; })()}
-  ${UI.veTab === 'plan' ? plannedForEntryHTML(UI.veDate) : `<section class="card"><div class="card-head"><div><h3>Unplanned visit</h3><div class="sub">Only customers of ${esc(dispName())}'s area are listed · customer not in the list? add it as a new customer</div></div><button type="button" class="btn btn-sm" data-act="nc-add">${I.plus} New customer</button></div>
+      <button class="tab ${UI.veTab === 'free' ? 'active' : ''}" data-act="ve-tab" data-v="free">${I.plus.replace('<svg', '<svg width="16" height="16" style="vertical-align:-3px"')} Unplanned visit</button>
+      <button class="tab ${UI.veTab === 'trav' ? 'active' : ''}" data-act="ve-tab" data-v="trav">${I.route.replace('<svg', '<svg width="16" height="16" style="vertical-align:-3px"')} Travel / H.O.${openTrip() ? ' <span class="tab-n">1</span>' : ''}</button></div>`; })()}
+  ${UI.veTab === 'plan' ? plannedForEntryHTML(UI.veDate) : UI.veTab === 'trav' ? travHTML() : `<section class="card"><div class="card-head"><div><h3>Unplanned visit</h3><div class="sub">Only customers of ${esc(dispName())}'s area are listed · customer not in the list? add it as a new customer</div></div><button type="button" class="btn btn-sm" data-act="nc-add">${I.plus} New customer</button></div>
     <form id="veForm" novalidate autocomplete="off">
       <div class="grid2 ve-grid">
         <div class="field cs-wrap" data-f="cust"><label for="veCust">Customer name</label><input type="search" id="veCust" placeholder="Type the customer name…" value="${c ? esc(c.name) : ''}" autocomplete="off"><div class="cs-list" id="veList" hidden></div><div class="err"></div></div>
@@ -1681,6 +1688,120 @@ function pageEntry(){
     <div class="field" style="min-width:170px"><label for="veListDate">Show date</label><input type="date" id="veListDate" value="${UI.listDate}" max="${t}"></div></div>
     ${list.length ? visitTableHTML(list) : emptyHTML('visit', 'No visits on this date', 'Saved visits appear here.')}
     ${missedTableHTML(MM().filter(x => x.date === UI.listDate), 'Not visited on this date')}</section>`;
+}
+/* =====================================================================
+   4.1: day-wise login / logout register. att[smId][YYYY-MM-DD] = {in, out, last, n} (ISO times).
+   in = first login (or first use) of the day, out = Log out button, last = last time the app was used.
+   Sent in the live file as att (not part of syncSig) — the coordinator sees who has logged in.
+   ===================================================================== */
+function attOf(id, d){ DB.att = DB.att || {}; const A = DB.att[id] || (DB.att[id] = {}); return A[d] || (A[d] = {in:'', out:'', last:'', n:0}); }
+function attTrim(){ const min = addDays(todayISO(), -62); Object.values(DB.att || {}).forEach(A => Object.keys(A).forEach(d => { if(d < min) delete A[d]; })); }
+function attMark(kind){
+  const id = curSm(); if(!id) return false; const now = new Date().toISOString(), x = attOf(id, todayISO());
+  if(kind === 'in'){ if(!x.in) x.in = now; x.n = (x.n || 0) + 1; x.out = ''; x.last = now; attTrim(); return true; }
+  if(kind === 'out'){ x.out = now; x.last = now; if(!x.in) x.in = now; return true; }
+  if(!x.in){ x.in = now; x.n = 1; x.last = now; attTrim(); return true; }       // first use today (stayed logged in since yesterday)
+  if(!x.last || Date.now() - new Date(x.last) > 10 * 60000){ x.last = now; return 'quiet'; }
+  return false;
+}
+function attTick(){ try{ if(document.hidden || !curSm()) return; const r = attMark('use'); if(r === true) save(); else if(r === 'quiet'){ try{ localStorage.setItem(KEY, JSON.stringify(coreOf(DB))); }catch(e){} } }catch(e){} }
+setInterval(attTick, 5 * 60000);
+document.addEventListener('visibilitychange', () => { if(!document.hidden) setTimeout(attTick, 1500); });
+/* =====================================================================
+   4.0: Travel (long journeys) and visits to INDIGO H.O. — the sales coordinator sees them every day
+   (follow-up without phone calls, and voucher approval)
+   ===================================================================== */
+const TRAV_MODES = ['Train', 'Bus', 'Flight', 'Own vehicle / Car', 'Taxi', 'Other'];
+const TT = () => (DB.trips || []).filter(x => inScope(x.smId));
+const tripDate = x => String(x.start || '').slice(0, 10);
+const tripHrs = x => { if(!x.start || !x.end) return null; const h = (new Date(x.end) - new Date(x.start)) / 3600000; return isFinite(h) && h >= 0 ? Math.round(h * 10) / 10 : null; };
+const openTrip = () => TT().filter(x => x.kind === 'travel' && !x.end).sort((a, b) => a.start < b.start ? 1 : -1)[0] || null;
+const dtLocal = d => { d = d || new Date(); return isoOf(d) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes()); };
+const dtTxt = s => s ? fmtShort(String(s).slice(0, 10)) + ' ' + String(s).slice(11, 16) : '';
+const hrsTxt = h => h == null ? '' : h >= 24 ? Math.floor(h / 24) + ' d ' + Math.round(h % 24) + ' h' : h + ' h';
+const qtyTxt = v => (+v || 0).toLocaleString('en-IN', {maximumFractionDigits:3});
+function travHTML(){
+  const o = openTrip(), t = todayISO(), now = dtLocal(), min = addDays(t, -7) + 'T00:00';
+  const L = TT().filter(x => tripDate(x) >= addDays(t, -30) || (x.kind === 'travel' && !x.end)).sort((a, b) => a.start < b.start ? 1 : -1);
+  return `${o ? `<section class="card trav-open"><div class="card-head"><div><h3>${I.route} On travel now</h3><div class="sub"><b>${esc(o.from)} → ${esc(o.to)}</b>${o.mode ? ' · ' + esc(o.mode) : ''} · started ${dtTxt(o.start)} (${hrsTxt(Math.max(0, Math.round((Date.now() - new Date(o.start)) / 360000) / 10))} so far)</div></div></div>
+      <div class="grid2 ve-grid"><div class="field"><label for="tvEndO">Reached on (date &amp; time)</label><input type="datetime-local" id="tvEndO" value="${now}" min="${esc(o.start)}" max="${now}"></div>
+      <div class="field"><label>&nbsp;</label><div class="row"><button type="button" class="btn btn-primary btn-lg" data-tv="end" data-id="${esc(o.id)}">${I.check} Reached — end travel</button></div></div></div></section>` : ''}
+  <section class="card"><div class="card-head"><div><h3>Travel — long journey</h3><div class="sub">For long journeys (10 hours or more one side, e.g. Mumbai → Sikkim). Save the start when you leave and end it when you reach. Your sales coordinator sees it — no phone call needed, and it helps your voucher approval.</div></div></div>
+    <form id="tvForm" novalidate autocomplete="off">
+      <div class="grid2 ve-grid">
+        <div class="field" data-f="from"><label for="tvFrom">Travel from</label><input type="text" id="tvFrom" maxlength="80" placeholder="City / place, e.g. Mumbai"><div class="err"></div></div>
+        <div class="field" data-f="to"><label for="tvTo">Destination (to)</label><input type="text" id="tvTo" maxlength="80" placeholder="City / place, e.g. Gangtok, Sikkim"><div class="err"></div></div>
+        <div class="field" data-f="st"><label for="tvStart">Travel start (date &amp; time)</label><input type="datetime-local" id="tvStart" value="${now}" min="${min}" max="${now}"><div class="err"></div></div>
+        <div class="field" data-f="en"><label for="tvEnd">Travel end (date &amp; time)</label><input type="datetime-local" id="tvEnd" min="${min}" max="${now}"><small>Leave blank while you are travelling — end it when you reach.</small><div class="err"></div></div>
+        <div class="field"><label for="tvMode">Travel by</label><select id="tvMode">${TRAV_MODES.map(m => `<option>${esc(m)}</option>`).join('')}</select></div>
+        <div class="field"><label for="tvRem">Remarks</label><input type="text" id="tvRem" maxlength="200" placeholder="Train / bus no., purpose…"></div>
+      </div>
+      <div class="row" style="margin-top:12px"><button type="submit" class="btn btn-primary btn-lg">${I.check} Save travel</button></div></form></section>
+  <section class="card"><div class="card-head"><div><h3>${I.home} Visit to INDIGO H.O.</h3><div class="sub">Mark the day you come to our head office</div></div></div>
+    <form id="hoForm" novalidate autocomplete="off"><div class="grid2 ve-grid">
+      <div class="field"><label for="hoDate">Date</label><input type="date" id="hoDate" value="${UI.veDate || t}" min="${addDays(t, -7)}" max="${t}"></div>
+      <div class="field"><label for="hoIn">In time</label><input type="time" id="hoIn" value="${now.slice(11)}"></div>
+      <div class="field"><label for="hoOut">Out time</label><input type="time" id="hoOut"><small>Optional</small></div>
+      <div class="field"><label for="hoRem">Purpose / remarks</label><input type="text" id="hoRem" maxlength="200" placeholder="Meeting, training, samples…"></div></div>
+      <div class="row" style="margin-top:12px"><button type="submit" class="btn btn-primary btn-lg">${I.check} Save H.O. visit</button></div></form></section>
+  <section class="card"><div class="card-head"><div><h3>My travel &amp; H.O. visits</h3><div class="sub">Last 30 days</div></div></div>
+    ${L.length ? tripTableHTML(L, true) : emptyHTML('route', 'Nothing saved yet', 'Saved travel and H.O. visits appear here.')}</section>`;
+}
+function tripTableHTML(L, act){
+  return `<div class="table-wrap"><table class="data"><thead><tr><th>Type</th><th>From → To</th><th>Start</th><th>End</th><th class="num">Hours</th><th>By</th><th>Remarks</th>${act ? '<th></th>' : ''}</tr></thead><tbody>
+  ${L.map(x => { const h = tripHrs(x); return `<tr><td>${x.kind === 'ho' ? '<span class="badge b-info">INDIGO H.O.</span>' : '<span class="badge b-plan">Travel</span>'}</td>
+    <td class="cust">${x.kind === 'ho' ? 'INDIGO H.O.' : esc(x.from) + ' → ' + esc(x.to)}</td><td class="nowrap">${dtTxt(x.start)}</td><td class="nowrap">${x.end ? dtTxt(x.end) : x.kind === 'travel' ? '<span class="badge b-warn">Travelling</span>' : '—'}</td>
+    <td class="num">${h == null ? '' : `<b${h >= 10 && x.kind === 'travel' ? ' style="color:#B45309"' : ''}>${hrsTxt(h)}</b>`}</td><td class="small">${esc(x.mode || '')}</td><td class="small">${esc(x.remarks || '')}</td>
+    ${act ? `<td class="actions">${x.kind === 'travel' && !x.end ? `<button class="btn btn-sm" data-tv="top">End</button> ` : ''}<button class="icon-btn danger" title="Delete" data-tv="del" data-id="${esc(x.id)}">${I.trash}</button></td>` : ''}</tr>`; }).join('')}</tbody></table></div>`;
+}
+document.addEventListener('submit', e => {
+  const f = e.target; if(!f || (f.id !== 'tvForm' && f.id !== 'hoForm')) return; e.preventDefault();
+  const me = curSm(); if(!me) return toast('Log in as a salesman first.', 'warn');
+  const v = id => norm(($('#' + id) || {}).value || ''), now = dtLocal(), rec = {id:uid(), smId:me, createdAt:new Date().toISOString()};
+  if(f.id === 'tvForm'){
+    ['from','to','st','en'].forEach(x => clearErr(f, x));
+    const from = v('tvFrom'), to = v('tvTo'), st = v('tvStart'), en = v('tvEnd'); let ok = true;
+    if(!from){ setErr(f, 'from', 'Enter where you start from.'); ok = false; }
+    if(!to){ setErr(f, 'to', 'Enter the destination.'); ok = false; }
+    if(!st || st > now){ setErr(f, 'st', 'Enter the start date and time (not in the future).'); ok = false; }
+    if(en && (en <= st || en > now)){ setErr(f, 'en', 'The end must be after the start and not in the future.'); ok = false; }
+    if(ok && !en && openTrip()){ toast('A travel is still open — end it first (top of this page).', 'warn', 6000); ok = false; }
+    if(!ok) return;
+    DB.trips = (DB.trips || []).concat(Object.assign(rec, {kind:'travel', from, to, start:st, end:en, mode:v('tvMode'), remarks:v('tvRem')}));
+    save(); toast(en ? 'Travel saved.' : 'Travel started. When you reach, tap “Reached — end travel”.', 'success', 5000); render();
+  } else {
+    const d = v('hoDate'), tin = v('hoIn') || '10:00', tout = v('hoOut');
+    if(!validISO(d) || d > todayISO()) return toast('Choose the date of the H.O. visit.', 'warn');
+    if(tout && tout <= tin) return toast('The out time must be after the in time.', 'warn');
+    DB.trips = (DB.trips || []).concat(Object.assign(rec, {kind:'ho', from:'', to:'INDIGO H.O.', start:d + 'T' + tin, end:tout ? d + 'T' + tout : '', mode:'', remarks:v('hoRem')}));
+    save(); toast('INDIGO H.O. visit saved.', 'success'); render();
+  }
+}, true);
+document.addEventListener('click', async e => {
+  const pq = e.target.closest && e.target.closest('[data-pq]'); if(pq){ UI.rQ = pq.dataset.pq; UI.rTab = 'pend'; if($('#modalRoot') && $('#modalRoot').innerHTML) closeModal(); return; }
+  const b = e.target.closest && e.target.closest('[data-tv]'); if(!b) return; e.preventDefault();
+  const a = b.dataset.tv; if(a === 'top'){ window.scrollTo(0, 0); const el = $('#tvEndO'); if(el) el.focus(); return; }
+  const x = (DB.trips || []).find(t => t.id === b.dataset.id); if(!x) return;
+  if(a === 'del'){ if(!(await confirmBox({title:'Delete this entry?', danger:true, okText:'Delete', message:`${x.kind === 'ho' ? 'INDIGO H.O. visit' : esc(x.from + ' → ' + x.to)} · ${dtTxt(x.start)}`}))) return; DB.trips = DB.trips.filter(t => t !== x); save(); render(); return; }
+  if(a === 'end'){ const en = norm(($('#tvEndO') || {}).value || ''), now = dtLocal();
+    if(!en || en <= x.start || en > now) return toast('Choose the date and time you reached (after the start, not in the future).', 'warn', 5000);
+    x.end = en; x.updatedAt = new Date().toISOString(); save(); toast(`Travel ended — ${hrsTxt(tripHrs(x))}.`, 'success'); render(); }
+});
+
+/* 4.0: pending sales orders from Busy (uploaded by the sales coordinator; P.O. dates of the last 1 year; pre-closed P.O.s removed by the office)
+   SM_MASTER.json master.pend = {at, by, file, rows:[[party, poNo, date, sku, item, pendingQty, unit]]} */
+function pendOf(){ const P = DB.master && DB.master.pend; return P && Array.isArray(P.rows) ? P : null; }
+const pendSort = (a, b) => (a[2] < b[2] ? -1 : a[2] > b[2] ? 1 : 0) || String(a[1]).localeCompare(String(b[1]));
+function pendMine(){ const P = pendOf(); if(!P) return []; const y1 = addDays(todayISO(), -365), ks = new Set(liveCustomers().map(c => key(c.name))); return P.rows.filter(r => r[2] >= y1 && ks.has(key(r[0]))); }
+function pendFor(c){ const P = pendOf(); if(!P || !c) return []; const k = key(c.name), y1 = addDays(todayISO(), -365); return P.rows.filter(r => r[2] >= y1 && key(r[0]) === k).sort(pendSort); }
+function pendMiniHTML(c){
+  if(!pendOf()) return ''; const L = pendFor(c);
+  if(!L.length) return `<div class="cc-pend small muted">No pending orders for this customer.</div>`;
+  const pos = new Set(L.map(r => r[1])).size;
+  return `<div class="cc-pend"><span class="cc-os-h">Pending orders <small>${pos} P.O.${pos === 1 ? '' : 's'} · ${L.length} SKU line${L.length === 1 ? '' : 's'}</small></span>
+    <div class="table-wrap"><table class="data"><thead><tr><th>P.O. no</th><th>Date</th><th>SKU</th><th class="num">Pending qty</th></tr></thead><tbody>
+    ${L.slice(0, 12).map(r => `<tr><td>${esc(r[1])}</td><td class="nowrap">${fmtShort(r[2])}</td><td>${esc(r[3] || r[4])}${r[3] && r[4] ? `<div class="small muted">${esc(r[4])}</div>` : ''}</td><td class="num"><b>${qtyTxt(r[5])}</b> ${esc(r[6] || '')}</td></tr>`).join('')}</tbody></table></div>
+    ${L.length > 12 ? `<a href="#reports/pend" data-pq="${esc(c.name)}" class="small">See all ${L.length} lines</a>` : ''}</div>`;
 }
 function missedTableHTML(L, title){
   if(!L.length) return '';
@@ -1975,7 +2096,7 @@ function dayPlanPrint(date){
    REPORTS — every report is a "spec" (kpis, charts, columns, rows) that is
    shown on screen and exported to Excel / PDF by the same code.
    ===================================================================== */
-const RTABS = [['cust','My customers'],['daily','Daily report'],['range','Date range'],['planned','Planned vs Visited'],['missed','Not visited'],['area','Area-wise'],['coverage','Coverage'],['os','Outstanding'],['dashboard','Monthly dashboard'],['team','Salesman-wise']];
+const RTABS = [['cust','My customers'],['daily','Daily report'],['range','Date range'],['planned','Planned vs Visited'],['missed','Not visited'],['area','Area-wise'],['coverage','Coverage'],['os','Outstanding'],['pend','Pending orders'],['dashboard','Monthly dashboard'],['team','Salesman-wise']];
 const col = (h, k, f='text', o={}) => Object.assign({h, k, f}, o);
 const sumAmt = L => r2(L.reduce((a, v) => a + v.orderAmt, 0));
 const vArea = v => { const c = custById(v.customerId) || v; return {state:c.state || v.state || '', district:c.district || v.district || '', pin:c.pin || v.pin || '', type:c.type || v.type || ''}; };
@@ -1991,6 +2112,16 @@ function visitKpis(L, days){
     {l:'Planned visits', v:num(p.length), h:`${L.length - p.length} unplanned`, c:'#6B2FA3'}];
 }
 const BUILD = {
+  pend(){
+    const P = pendOf(), q = key(UI.rQ || ''), t = todayISO();
+    const L = pendMine().filter(r => !q || key(r[0] + ' ' + r[1] + ' ' + r[3] + ' ' + r[4]).includes(q)).sort((a, b) => String(a[0]).localeCompare(String(b[0])) || pendSort(a, b));
+    const rows = L.map((r, i) => ({n:i + 1, customer:r[0], po:r[1], date:r[2], sku:r[3], item:r[4], qty:+r[5] || 0, unit:r[6] || '', days:diffDays(t, r[2])}));
+    return {title:'Pending orders', file:'Pending_Orders_' + t, period:P ? `From Busy · updated by the office ${dtShort(P.at)} · P.O. dates of the last 1 year` : 'No pending order list from the office yet',
+      controls:`<div class="field" style="min-width:230px"><label for="rQ">Find customer / P.O. / SKU</label><input type="search" id="rQ" value="${esc(UI.rQ || '')}" placeholder="Customer, P.O. no or SKU…"></div>`,
+      kpis:[{l:'Customers', v:num(new Set(L.map(r => key(r[0]))).size), h:'with pending orders', c:'#1F5FAE'}, {l:'P.O.s pending', v:num(new Set(L.map(r => key(r[0]) + '|' + r[1])).size), h:'', c:'#B8733A'}, {l:'SKU lines', v:num(L.length), h:'', c:'#6B2FA3'}, {l:'Pending qty', v:qtyTxt(L.reduce((a, r) => a + (+r[5] || 0), 0)), h:'all SKUs', c:'#157A45'}],
+      columns:[col('#','n','num'), col('Customer','customer','text',{bold:true, w:30}), col('P.O. no','po'), col('P.O. date','date','date'), col('SKU','sku'), col('Item','item','text',{w:26}), col('Pending qty','qty','qty',{bold:true}), col('Unit','unit'), col('Days old','days','num')],
+      rows, notes:'Pre-closed P.O.s are removed by the office. If a P.O. is already supplied, tell your sales coordinator.'};
+  },
   daily(){
     const d = UI.rDate || todayISO(), L = VV().filter(v => v.date === d).sort((a, b) => (a.createdAt || '') < (b.createdAt || '') ? -1 : 1);
     return {title:'Daily Visit Report', file:'Daily_' + d, period:fmtLong(d), controls:`<div class="field"><label for="rDate">Date</label><input type="date" id="rDate" value="${d}" max="${todayISO()}"></div>`,
@@ -2141,7 +2272,7 @@ function pageReports(){
 function cellText(c, v){
   if(c.f === 'cat') return CAT_LABEL[v] || 'Regular';
   if(v == null || v === '') return c.f === 'money' || c.f === 'num' ? '' : '';
-  if(c.f === 'money') return money(v); if(c.f === 'num') return num(v); if(c.f === 'pct') return (+v).toFixed(1) + '%'; if(c.f === 'date') return fmtShort(v);
+  if(c.f === 'money') return money(v); if(c.f === 'num') return num(v); if(c.f === 'qty') return qtyTxt(v); if(c.f === 'pct') return (+v).toFixed(1) + '%'; if(c.f === 'date') return fmtShort(v);
   return String(v);
 }
 function cellHTML(c, v, r){
@@ -2152,7 +2283,7 @@ function cellHTML(c, v, r){
   const t = cellText(c, v); return t === '' ? '<span class="muted">—</span>' : esc(t);
 }
 function reportBody(S){
-  const isNum = c => ['money','num','pct'].includes(c.f);
+  const isNum = c => ['money','num','pct','qty'].includes(c.f);
   const halves = (S.charts || []).filter(c => c.half), fulls = (S.charts || []).filter(c => !c.half);
   return `<div class="kpis">${S.kpis.map(k => `<div class="kpi" style="--c:${k.c}"><div class="kl">${esc(k.l)}</div><div class="kv">${esc(k.v)}</div><div class="kh">${esc(k.h || '')}</div></div>`).join('')}</div>
     ${S.html ? `<section class="card">${S.html}</section>` : ''}
@@ -2207,7 +2338,7 @@ function exportExcel(S){
   put(3, 0, S.kpis.map(k => `${k.l}: ${k.v}`).join('     |     '), Object.assign({}, XS.meta, {font:{sz:10, bold:true, color:{rgb:'132743'}}})); merges.push({s:{r:3, c:0}, e:{r:3, c:nc - 1}});
   const hr = 5; S.columns.forEach((c, j) => put(hr, j, c.h, XS.head));
   S.rows.forEach((row, i) => S.columns.forEach((c, j) => { const v = row[c.k];
-    if(c.f === 'money' || c.f === 'num' || c.f === 'pct'){ if(v == null || v === '') put(hr + 1 + i, j, '', XS.cell); else put(hr + 1 + i, j, +v, Object.assign({}, XS.cell, {numFmt:c.f === 'money' ? '#,##,##0.00' : c.f === 'pct' ? '0.0"%"' : '#,##0'}, c.bold ? {font:{bold:true}} : {}), 'n'); }
+    if(c.f === 'money' || c.f === 'num' || c.f === 'pct' || c.f === 'qty'){ if(v == null || v === '') put(hr + 1 + i, j, '', XS.cell); else put(hr + 1 + i, j, +v, Object.assign({}, XS.cell, {numFmt:c.f === 'money' ? '#,##,##0.00' : c.f === 'pct' ? '0.0"%"' : c.f === 'qty' ? '#,##0.###' : '#,##0'}, c.bold ? {font:{bold:true}} : {}), 'n'); }
     else put(hr + 1 + i, j, c.f === 'date' ? fmtShort(v) : (v == null ? '' : String(v)), Object.assign({}, XS.cell, c.bold ? {font:{bold:true}} : {})); }));
   let last = hr + S.rows.length;
   if(S.foot){ last++; S.columns.forEach((c, j) => { const v = S.foot[c.k]; if(typeof v === 'number') put(last, j, v, Object.assign({}, XS.foot, {numFmt:c.f === 'money' ? '#,##,##0.00' : '#,##0'}), 'n'); else put(last, j, v == null ? '' : String(v), XS.foot); }); }
@@ -2635,7 +2766,7 @@ function backupPayload(){ return JSON.stringify(Object.assign({app:APP_NAME, kin
 function smPayload(s){
   const {pwHash, ...info} = s;
   return JSON.stringify({app:APP_NAME, kind:'salesman-data', version:APP_VERSION, exportedAt:new Date().toISOString(), role:'SM', live:true, company:DB.settings.company, salesman:info,
-    visits:DB.visits.filter(v => v.smId === s.id), plans:DB.plans.filter(p => p.smId === s.id), missed:DB.missed.filter(x => x.smId === s.id), custCat:DB.custCat[s.id] || {}, notLive:DB.notLive, customerCount:DB.customers.length, newCust:(DB.newCust || []).filter(c => c.smId === s.id), pw:s.pwHash ? {h:s.pwHash, at:s.pwAt || ''} : null});
+    visits:DB.visits.filter(v => v.smId === s.id), plans:DB.plans.filter(p => p.smId === s.id), missed:DB.missed.filter(x => x.smId === s.id), custCat:DB.custCat[s.id] || {}, notLive:DB.notLive, customerCount:DB.customers.length, newCust:(DB.newCust || []).filter(c => c.smId === s.id), trips:(DB.trips || []).filter(x => x.smId === s.id), att:(DB.att || {})[s.id] || {}, pw:s.pwHash ? {h:s.pwHash, at:s.pwAt || ''} : null});
 }
 function setupPayload(){ return JSON.stringify({app:APP_NAME, kind:'setup', version:APP_VERSION, exportedAt:new Date().toISOString(), settings:{company:DB.settings.company, logo:DB.settings.logo, backDays:DB.settings.backDays, planDays:DB.settings.planDays},
   team:DB.team, customers:DB.customers, master:DB.master, pins:DB.pins, os:DB.os, notLive:DB.notLive}); }
@@ -2681,6 +2812,8 @@ async function smDataIn(file){
   DB.plans = DB.plans.filter(p => p.smId !== s.id).concat((d.plans || []).filter(p => p && validISO(p.planDate)).map(tag));
   DB.missed = DB.missed.filter(x => x.smId !== s.id).concat((d.missed || []).filter(x => x && validISO(x.planDate)).map(tag));
   if(d.custCat) DB.custCat[s.id] = d.custCat;
+  if(d.att && typeof d.att === 'object') (DB.att = DB.att || {})[s.id] = d.att;
+  if(Array.isArray(d.trips)) DB.trips = (DB.trips || []).filter(x => x.smId !== s.id).concat(d.trips.filter(x => x && x.id && x.start).map(tag));
   if(d.notLive) Object.assign(DB.notLive, d.notLive);
   DB.meta.smImports = Object.assign(DB.meta.smImports || {}, {[s.id]:d.exportedAt}); save(); toast(`${smLabel(s)}'s data loaded.`, 'success'); render();
 }
@@ -2864,6 +2997,8 @@ async function webRestore(me){
   const nv = DB.visits.length, nm = DB.missed.length;
   DB.visits = add(DB.visits, d.visits, v => validISO(v.date)); DB.missed = add(DB.missed, d.missed, x => validISO(x.planDate));
   if(empty) DB.plans = add(DB.plans, d.plans, p => validISO(p.planDate));
+  if(d.att && typeof d.att === 'object'){ const A = (DB.att = DB.att || {})[me.id] = (DB.att || {})[me.id] || {}; Object.entries(d.att).forEach(([dt, x]) => { if(!x) return; const y = A[dt] || (A[dt] = {in:'', out:'', last:'', n:0}); if(x.in && (!y.in || x.in < y.in)) y.in = x.in; if((x.last || '') > (y.last || '')) y.last = x.last; if((x.out || '') > (y.out || '')) y.out = x.out; y.n = Math.max(y.n || 0, x.n || 0); }); }
+  if(Array.isArray(d.trips)){ const tids = new Set((DB.trips || []).map(x => x.id)); DB.trips = (DB.trips || []).concat(d.trips.filter(x => x && x.id && x.start && !tids.has(x.id)).map(tag)); }
   if(d.custCat && !Object.keys(DB.custCat[me.id] || {}).length) DB.custCat[me.id] = d.custCat;
   if(Array.isArray(d.newCust)){ const ids = new Set(allCust().map(c => c.id)); DB.newCust = (DB.newCust || []).concat(d.newCust.filter(c => c && c.id && !ids.has(c.id))); }
   applyOrders();
